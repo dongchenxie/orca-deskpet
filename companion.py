@@ -609,9 +609,10 @@ class Companion(Overlay):
         self.connect("button-release-event", self.up)
         self.connect("motion-notify-event", self.drag)
         self.card = Card(self)
-        self.reposition(prefs.get("x"), prefs.get("y"))
+        initial = self.reposition(prefs.get("x"), prefs.get("y"))
         self.show_all()
-        self.rebuild()
+        # X11 can still report the origin until the window manager accepts the move.
+        self.rebuild(initial)
         self.load_skin()
         GLib.timeout_add_seconds(2, self.load_skin)
         self.get_window().set_cursor(Gdk.Cursor.new_from_name(self.get_display(), "pointer"))
@@ -628,14 +629,13 @@ class Companion(Overlay):
     def observe(self):
         self.monitor.loop(lambda snap: GLib.idle_add(self.accept, snap), self.stop)
 
-    def rebuild(self):
-        self.reposition(*self.get_position())
+    def rebuild(self, target=None):
+        x, y = self.reposition(*(target or self.get_position()))
         self.card.anchor = self
         for p in self.peers:
             p.destroy()
         self.peers = []
         d = self.get_display()
-        x, y = self.get_position()
         host = d.get_monitor_at_point(x + int(self.scale * 96), y + int(self.scale * 104))
         self.host = host
         for i in range(d.get_n_monitors()):
@@ -706,11 +706,12 @@ class Companion(Overlay):
             a = self.workarea()
             x, y = a.x + a.width - w - 24, a.y + a.height - h - 20
         a = self.workarea(x + w // 2, y + h // 2)
-        self.move(
-            int(max(a.x, min(x, a.x + a.width - w))), int(max(a.y, min(y, a.y + a.height - h)))
-        )
+        x = int(max(a.x, min(x, a.x + a.width - w)))
+        y = int(max(a.y, min(y, a.y + a.height - h)))
+        self.move(x, y)
         if self.card.get_visible():
             GLib.idle_add(self.card.place)
+        return x, y
 
     def save(self):
         if self.demo:
@@ -994,7 +995,7 @@ class Companion(Overlay):
         menu.append(sizes)
         add(
             "回到右下角",
-            lambda: (self.reposition(), GLib.idle_add(self.rebuild), GLib.idle_add(self.save)),
+            lambda: (self.rebuild(self.reposition()), GLib.idle_add(self.save)),
         )
         divider()
         add("退出 GPT娘", self.quit)
@@ -1011,8 +1012,7 @@ class Companion(Overlay):
         w, h = int(value * 192), int(value * 208)
         self.set_size_request(w, h)
         self.resize(w, h)
-        self.reposition(round(x + 96 * (old - value)), round(y + 208 * (old - value)))
-        self.rebuild()
+        self.rebuild((round(x + 96 * (old - value)), round(y + 208 * (old - value))))
         self.tick()
         GLib.idle_add(self.save)
 
