@@ -1,0 +1,224 @@
+"""In-memory form, controls and receipts. No desktop session or subprocess required."""
+
+import unittest
+from dataclasses import replace
+from unittest.mock import Mock, call, patch
+
+import native_form as form
+from orca_state import Notice, Question
+
+
+def node(role, label="", *children, tag=""):
+    obj = Mock()
+    obj.get_role_name.return_value = role
+    obj.get_name.return_value = label
+    obj.get_attributes.return_value = {"tag": tag}
+    obj.get_parent.return_value = None
+    obj.get_child_count.return_value = len(children)
+    obj.get_child_at_index.side_effect = children.__getitem__
+    for child in children:
+        child.get_parent.return_value = obj
+    return obj
+
+
+def button(index, label):
+    return node("push button", label, node("static", str(index)), node("static", label))
+
+
+class NativeFormTest(unittest.TestCase):
+    def setUp(self):
+        for guard in [
+            patch.object(form.subprocess, "run", side_effect=AssertionError("No CLI")),
+            patch.object(form.Desktop, "__init__", side_effect=AssertionError("No desktop")),
+            patch.object(form.time, "sleep"),
+        ]:
+            guard.start()
+            self.addCleanup(guard.stop)
+        self.q = Question("选什么颜色？", ("红色", "蓝色"))
+        self.n = Notice(
+            "test",
+            "示例助手",
+            "彩纸",
+            self.q.prompt,
+            ("bot", "demo_bot", "5"),
+            questions=(self.q,),
+            version=2,
+            uid="demo_item",
+            event_id="e1",
+        )
+        self.options = [button(i, s) for i, s in enumerate(self.q.options, 1)]
+        self.entry = node("entry", tag="textarea")
+        self.entry.get_text.return_value = ""
+
+        def write(text):
+            self.entry.get_text.return_value = text
+            return True
+
+        self.entry.set_text_contents.side_effect = write
+        self.other = node("push button", "发送答案")
+        self.send = node("push button", "Send")
+        self.buttons = [*self.options, self.other, self.send]
+        self.ui = Mock(spec=form.Desktop)
+        self.ui.get.return_value = self.options, self.entry, self.buttons
+        self.ui.checked.return_value = False
+        self.ui.enabled.return_value = True
+        self.ui.read.side_effect = lambda entry: entry.get_text(0, -1)
+        self.ui.fill.side_effect = lambda entry, text: form.Desktop.fill(self.ui, entry, text)
+        self.fresh = Mock(return_value=True)
+        self.verified = Mock(return_value=True)
+
+    def root(self, *extra):
+        group = node("panel", self.q.prompt, *self.buttons, self.entry, *extra)
+        article = node("section", "", group, tag="article")
+        return node("section", "", node("heading", "#5 彩纸"), article, tag="fieldset")
+
+    def submit(self, answers):
+        return form.submit(self.n, answers, self.ui, self.fresh, self.verified)
+
+    def test_single_choice(self):
+        self.assertEqual(self.submit([([1], "")]), "sent")
+        self.ui.press.assert_called_once_with(self.options[1])
+        self.entry.set_text_contents.assert_not_called()
+        self.verified.assert_called_once_with(self.n, "蓝色")
+
+    def test_other(self):
+        self.assertEqual(self.submit([([], "  绿色  ")]), "sent")
+        self.entry.set_text_contents.assert_called_once_with("绿色")
+        self.ui.press.assert_called_once_with(self.other)
+        self.verified.assert_called_once_with(self.n, "绿色")
+
+    def test_read_uses_atspi_text_interface(self):
+        class Entry:
+            def get_text(self):
+                raise AssertionError("Accessible.get_text takes no offsets")
+
+        entry = Entry()
+        api = Mock()
+        api.Text.get_text.return_value = "已有文字"
+        self.assertEqual(form.Desktop.read(Mock(a=api), entry), "已有文字")
+        api.Text.get_text.assert_called_once_with(entry, 0, -1)
+
+    def test_wait_for_delayed_text_and_submit(self):
+        self.ui.read.side_effect = ["", "", "绿色", "绿色", "绿色"]
+        initial = self.options, self.entry, self.options
+        ready = self.options, self.entry, self.buttons
+        self.ui.get.side_effect = [initial, initial, initial, ready, ready]
+        self.ui.enabled.side_effect = [False, True]
+        self.assertEqual(self.submit([([], "绿色")]), "sent")
+        self.entry.set_text_contents.assert_called_once_with("绿色")
+        self.ui.press.assert_called_once_with(self.other)
+
+    def test_stop_if_typed_text_changed(self):
+        self.ui.read.side_effect = ["", "用户的草稿"]
+        self.assertEqual(self.submit([([], "绿色")]), "draft")
+        self.entry.set_text_contents.assert_called_once_with("绿色")
+        self.ui.press.assert_not_called()
+
+    def test_no_second_press_on_missing_checked_state(self):
+        self.n = replace(self.n, questions=(replace(self.q, multi=True),))
+        self.assertEqual(self.submit([([0, 1], "")]), "draft")
+        self.ui.press.assert_called_once_with(self.options[0])
+        self.verified.assert_not_called()
+
+    def test_delayed_checked_state(self):
+        self.n = replace(self.n, questions=(replace(self.q, multi=True),))
+        self.ui.checked.side_effect = [
+            False,
+            False,
+            False,
+            False,
+            True,
+            False,
+            True,
+            False,
+            True,
+            True,
+        ]
+        self.assertEqual(self.submit([([0, 1], "")]), "sent")
+        self.assertEqual(
+            self.ui.press.call_args_list, [call(b) for b in [*self.options, self.send]]
+        )
+
+    def test_multi_choice_and_other(self):
+        self.n = replace(self.n, questions=(replace(self.q, multi=True),))
+        checked = set()
+        self.ui.checked.side_effect = checked.__contains__
+        self.ui.press.side_effect = checked.add
+        self.assertEqual(self.submit([([0, 1], "绿色")]), "sent")
+        self.assertEqual(
+            self.ui.press.call_args_list, [call(b) for b in [*self.options, self.send]]
+        )
+        self.verified.assert_called_once_with(self.n, "红色, 蓝色, 绿色")
+
+    def test_multiple_questions_and_invalid_answers(self):
+        n = replace(self.n, questions=(self.q, Question("尺寸？", ("小", "大"))))
+        self.assertEqual(
+            form.words_for(n, [([0], ""), ([], "中")]), "选什么颜色？ → 红色\n尺寸？ → 中"
+        )
+        for answer in [
+            ([], ""),
+            ([2], ""),
+            ([True], ""),
+            ([1, 1], ""),
+            ([0, 1], ""),
+            ([0], "绿色"),
+            ([], "两\n行"),
+        ]:
+            with self.assertRaises(ValueError):
+                form.words_for(self.n, [answer])
+        ambiguous = replace(self.n, questions=(replace(self.q, options=("红色", "红色")),))
+        with self.assertRaises(ValueError):
+            form.words_for(ambiguous, [([0], "")])
+
+    def test_stale_before_open_or_before_press(self):
+        self.fresh.return_value = False
+        self.assertEqual(self.submit([([1], "")]), "changed")
+        self.ui.get.assert_not_called()
+        self.fresh.side_effect = [True, True, False]
+        self.assertEqual(self.submit([([1], "")]), "changed")
+        self.ui.press.assert_not_called()
+        self.verified.assert_not_called()
+
+    def test_unconfirmed_reply_is_never_sent_twice(self):
+        self.verified.return_value = False
+        self.assertEqual(self.submit([([0], "")]), "unknown")
+        self.ui.press.assert_called_once_with(self.options[0])
+        self.assertGreater(self.verified.call_count, 1)
+
+    def test_press_failure_is_not_retried(self):
+        self.ui.press.side_effect = ValueError("refused")
+        with self.assertRaises(ValueError):
+            self.submit([([1], "")])
+        self.ui.press.assert_called_once_with(self.options[1])
+        self.verified.assert_not_called()
+
+    def test_keep_existing_drafts(self):
+        self.ui.checked.return_value = True
+        self.assertEqual(self.submit([([1], "")]), "draft")
+        self.ui.checked.return_value = False
+        self.entry.get_text.return_value = "已有文字"
+        with self.assertRaisesRegex(ValueError, "existing draft"):
+            self.submit([([], "绿色")])
+        self.entry.set_text_contents.assert_not_called()
+        self.ui.press.assert_not_called()
+
+    def test_find_form_uses_correct_heading_prompt_and_controls(self):
+        root = self.root()
+        options, entry, controls = form.find_form(root, self.n, self.q)
+        self.assertEqual(options, self.options)
+        self.assertIs(entry, self.entry)
+        self.assertEqual(controls, self.buttons)
+        self.assertIsNone(form.find_form(root, replace(self.n, title="礼盒"), self.q))
+        self.assertIsNone(form.find_form(root, self.n, replace(self.q, prompt="换个颜色？")))
+
+    def test_reject_ambiguous_buttons(self):
+        with self.assertRaises(ValueError):
+            form.find_form(self.root(button(1, "红色")), self.n, self.q)
+        self.buttons.append(node("push button", "发送答案"))
+        with self.assertRaises(ValueError):
+            self.submit([([], "绿色")])
+        self.ui.press.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

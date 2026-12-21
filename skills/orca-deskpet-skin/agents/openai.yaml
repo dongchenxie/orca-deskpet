@@ -1,0 +1,4 @@
+interface:
+  display_name: "Orca 桌宠换肤"
+  short_description: "从文字或参考图制作 Orca 桌宠动画，预览并切换本地皮肤"
+  default_prompt: "请用 $orca-deskpet-skin 把我的 Orca 桌宠换成戴黄色围巾的小海獭，生成动画并预览。"
