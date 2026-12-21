@@ -1,5 +1,7 @@
 # Orca Deskpet · GPT娘
 
+[MIT + NO CLAUDE License（MITNC-1.0）](LICENSE) · [GPT娘 素材许可](ARTWORK.md)
+
 整个 Linux 桌面只有一只 GPT娘。把她拖到任意屏幕，松手后她就留在那里。点她看 Orca 的待办，选答案，或给正在使用的 Bot 发消息。
 
 <p align="center">
@@ -88,4 +90,8 @@ skin=skills/orca-deskpet-skin/scripts/skin.py
 
 单元测试使用模拟数据。装有 `xvfb` 和 `xauth` 时，可运行 `/usr/bin/python3 -B checks/one_pet.py`，在隔离的虚拟桌面上验证跨屏拖动、卡片跟随和位置保存。演示模式可练习选项、消息和草稿切换。真实发送会影响实际工作，请核对收件人和题目。
 
-代码、技能与文字文档采用 [MIT 许可](LICENSE)。GPT娘 动画、图标和演示图见 [素材说明](ARTWORK.md)。
+代码、换肤技能和文字文档采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)。这份[自定义许可](https://github.com/the-shop/mitnc)允许符合条件的用户使用、修改、分发和销售项目，分发时须保留版权声明、许可声明和第 2 条限制。
+
+第 2 条排除 Anthropic、其关联方及条款列明的其他主体。独立用户仍可为自己的用途选择工具，但这不会授予 Anthropic 保留项目内容、用于训练或评估等权利。完整范围以 [LICENSE](LICENSE) 为准。
+
+GPT娘 动画、图标和演示图单独授权，详见[素材说明](ARTWORK.md)。
