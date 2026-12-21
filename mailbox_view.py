@@ -148,7 +148,6 @@ class Mail:
                 and time.monotonic() >= self.pet.inbox.mute_until
             ):
                 self.stamp += 1
-                card.anchor = self.pet.at_pointer()
                 card.mode = "alert"
                 card.open()
                 GLib.timeout_add_seconds(9, self.fade, self.stamp)

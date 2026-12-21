@@ -139,7 +139,6 @@ class Card(Overlay):
     def __init__(self, pet):
         super().__init__("GPT娘 · Orca")
         self.pet = pet
-        self.anchor = pet
         self.signature = None
         self.editor = None
         self.drafts = {}
@@ -171,8 +170,8 @@ class Card(Overlay):
         return False
 
     def place(self):
-        x, y = self.anchor.get_position()
-        pw, ph = self.anchor.get_size()
+        x, y = self.pet.get_position()
+        pw, ph = self.pet.get_size()
         w, h = self.get_size()
         area = self.pet.workarea(x + pw // 2, y + ph // 2)
         px = x + pw // 2 - w // 2
@@ -198,13 +197,6 @@ class Card(Overlay):
         else:
             if self.mode == "alert":
                 self.mode = "work"
-            self.open()
-
-    def at(self, window):
-        if self.anchor == window:
-            self.toggle()
-        else:
-            self.anchor = window
             self.open()
 
     def open(self):
@@ -331,7 +323,7 @@ class Card(Overlay):
             if interactive:
                 self.editor = Choices(n, self, self.edited)
                 self.editor.set_max_content_height(
-                    max(115, min(342, pet.workarea(*self.anchor.get_position()).height - 432))
+                    max(115, min(342, pet.workarea(*self.pet.get_position()).height - 432))
                 )
                 col.pack_start(self.editor, False, False, 0)
             elif n.question and n.question != n.title:
@@ -488,72 +480,6 @@ class Card(Overlay):
             self.hide()
 
 
-class SidePet(Overlay):
-    """An extra view of the same inbox, one per additional display."""
-
-    def __init__(self, owner, screen):
-        super().__init__("GPT娘 · " + (screen.get_model() or "Orca"))
-        self.owner = owner
-        self.screen = screen
-        self.press = None
-        self.moved = False
-        self.cell = None
-        self.connect("draw", self.paint)
-        self.connect("delete-event", lambda *_: True)
-        self.add_events(
-            Gdk.EventMask.BUTTON_PRESS_MASK
-            | Gdk.EventMask.BUTTON_RELEASE_MASK
-            | Gdk.EventMask.BUTTON1_MOTION_MASK
-        )
-        self.connect("button-press-event", self.down)
-        self.connect("button-release-event", self.up)
-        self.connect("motion-notify-event", self.drag)
-        area = screen.get_workarea()
-        w, h = int(owner.scale * 192), int(owner.scale * 208)
-        self.set_size_request(w, h)
-        self.move(area.x + area.width - w - 24, area.y + area.height - h - 20)
-        self.show_all()
-        self.get_window().set_cursor(Gdk.Cursor.new_from_name(self.get_display(), "pointer"))
-
-    def paint(self, _, cr):
-        return self.owner.paint(self, cr)
-
-    def down(self, _, e):
-        if e.button == 3:
-            self.owner.card.anchor = self
-            self.owner.menu(e)
-        elif e.button == 1:
-            self.press = (e.x_root, e.y_root, *self.get_position())
-            self.moved = False
-        return True
-
-    def drag(self, _, e):
-        if self.press:
-            x0, y0, x, y = self.press
-            dx, dy = e.x_root - x0, e.y_root - y0
-            if abs(dx) + abs(dy) > 5:
-                self.moved = True
-                a = self.screen.get_workarea()
-                w, h = self.get_size()
-                self.move(
-                    int(max(a.x, min(x + dx, a.x + a.width - w))),
-                    int(max(a.y, min(y + dy, a.y + a.height - h))),
-                )
-                if self.owner.card.anchor == self:
-                    self.owner.card.place()
-        return True
-
-    def up(self, _, e):
-        if e.button == 1 and self.press:
-            self.press = None
-            if self.moved:
-                self.owner.play(JUMP)
-            else:
-                self.owner.play(WAVE)
-                self.owner.card.at(self)
-        return True
-
-
 class Companion(Overlay):
     def __init__(self, demo=False):
         super().__init__("GPT娘")
@@ -587,7 +513,6 @@ class Companion(Overlay):
         self.track = bool(prefs.get("track", True))
         self.surfaces = {}
         self.skin_key = None
-        self.peers = []
         self.press = None
         self.dragging = False
         self.event_row = WAVE
@@ -609,17 +534,17 @@ class Companion(Overlay):
         self.connect("button-release-event", self.up)
         self.connect("motion-notify-event", self.drag)
         self.card = Card(self)
-        initial = self.reposition(prefs.get("x"), prefs.get("y"))
+        self.reposition(prefs.get("x"), prefs.get("y"))
         self.show_all()
-        # X11 can still report the origin until the window manager accepts the move.
-        self.rebuild(initial)
         self.load_skin()
         GLib.timeout_add_seconds(2, self.load_skin)
         self.get_window().set_cursor(Gdk.Cursor.new_from_name(self.get_display(), "pointer"))
         self.tick()
         GLib.timeout_add(60, self.tick)
         GLib.timeout_add_seconds(3, self.remind)
-        self.get_screen().connect("monitors-changed", lambda *_: GLib.idle_add(self.rebuild))
+        self.get_screen().connect(
+            "monitors-changed", lambda *_: GLib.idle_add(self.monitors_changed)
+        )
         if demo:
             self.sample()
         else:
@@ -629,20 +554,10 @@ class Companion(Overlay):
     def observe(self):
         self.monitor.loop(lambda snap: GLib.idle_add(self.accept, snap), self.stop)
 
-    def rebuild(self, target=None):
-        x, y = self.reposition(*(target or self.get_position()))
-        self.card.anchor = self
-        for p in self.peers:
-            p.destroy()
-        self.peers = []
-        d = self.get_display()
-        host = d.get_monitor_at_point(x + int(self.scale * 96), y + int(self.scale * 104))
-        self.host = host
-        for i in range(d.get_n_monitors()):
-            m = d.get_monitor(i)
-            if m != host:
-                self.peers.append(SidePet(self, m))
-        self.last_cell = None
+    def monitors_changed(self):
+        # Keep the one pet reachable if its display has been disconnected.
+        if not self.dragging:
+            self.reposition(*self.get_position())
         return False
 
     def load_skin(self):
@@ -700,12 +615,12 @@ class Companion(Overlay):
         )
         return screen.get_workarea()
 
-    def reposition(self, x=None, y=None):
+    def reposition(self, x=None, y=None, *, area=None):
         w, h = int(192 * self.scale), int(208 * self.scale)
         if type(x) is not int or type(y) is not int:
-            a = self.workarea()
-            x, y = a.x + a.width - w - 24, a.y + a.height - h - 20
-        a = self.workarea(x + w // 2, y + h // 2)
+            area = area or self.workarea()
+            x, y = area.x + area.width - w - 24, area.y + area.height - h - 20
+        a = area or self.workarea(x + w // 2, y + h // 2)
         x = int(max(a.x, min(x, a.x + a.width - w)))
         y = int(max(a.y, min(y, a.y + a.height - h)))
         self.move(x, y)
@@ -713,10 +628,17 @@ class Companion(Overlay):
             GLib.idle_add(self.card.place)
         return x, y
 
-    def save(self):
+    def move_to_corner(self):
+        x, y = self.get_position()
+        w, h = self.get_size()
+        area = self.workarea(x + w // 2, y + h // 2)
+        self.save(self.reposition(area=area))
+
+    def save(self, position=None):
         if self.demo:
             return
-        x, y = self.get_position()
+        # X11 can still report the previous coordinates just after a move.
+        x, y = position or self.get_position()
         try:
             PREFS.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             PREFS.write_text(json.dumps(dict(x=x, y=y, track=self.track, scale=self.scale)))
@@ -741,11 +663,6 @@ class Companion(Overlay):
 
     def wave(self):
         self.play(WAVE)
-
-    def at_pointer(self):
-        _, mx, my = self.pointer.get_position()
-        m = self.get_display().get_monitor_at_point(mx, my)
-        return next((p for p in self.peers if p.screen == m), self)
 
     def probe_result(self, connected):
         self.can_answer = connected
@@ -777,7 +694,6 @@ class Companion(Overlay):
             self.error = ""
             self.play(WAVE)
             if not self.card.get_visible():
-                self.card.anchor = self.at_pointer()
                 self.card.mode = "work"
             elif self.card.mode == "alert":
                 self.card.mode = "work"
@@ -818,7 +734,6 @@ class Companion(Overlay):
         if self.inbox.update(self.inbox.rows, time.monotonic(), self.snapshot.online):
             self.play(WAVE)
             if not self.card.get_visible():
-                self.card.anchor = self.at_pointer()
                 self.card.work()
             else:
                 self.card.open()
@@ -828,12 +743,6 @@ class Companion(Overlay):
         now = time.monotonic()
         x, y = self.get_position()
         _, mx, my = self.pointer.get_position()
-        if self.peers:
-            monitor = self.get_display().get_monitor_at_point(mx, my)
-            for peer in self.peers:
-                if peer.screen == monitor:
-                    x, y = peer.get_position()
-                    break
         if self.cursor != (mx, my):
             if self.cursor:
                 self.moved = now
@@ -869,11 +778,10 @@ class Companion(Overlay):
                 region.union(
                     cairo.RectangleInt(int(self.scale * 133), int(self.scale * 27), 32, 32)
                 )
-            for win in [self, *self.peers]:
-                win.get_window().input_shape_combine_region(region, 0, 0)
-                if not self.get_screen().is_composited():
-                    win.get_window().shape_combine_region(region, 0, 0)
-                win.queue_draw()
+            self.get_window().input_shape_combine_region(region, 0, 0)
+            if not self.get_screen().is_composited():
+                self.get_window().shape_combine_region(region, 0, 0)
+            self.queue_draw()
         return True
 
     def paint(self, _, cr):
@@ -899,7 +807,6 @@ class Companion(Overlay):
 
     def down(self, _, e):
         if e.button == 3:
-            self.card.anchor = self
             self.menu(e)
             return True
         if e.button == 1:
@@ -925,30 +832,26 @@ class Companion(Overlay):
             prev = self.get_position()[0]
             if abs(x + dx - prev) > 2:
                 self.direction = RIGHT if x + dx > prev else LEFT
-            self.reposition(x + dx, y + dy)
+            # Stay under the pointer while crossing monitor boundaries.
+            self.move(x + dx, y + dy)
         return True
 
     def up(self, _, e):
         if e.button != 1 or self.press is None:
             return False
+        sx, sy, x, y = self.press
         self.press = None
         if self.dragging:
             self.dragging = False
-            x, y = self.get_position()
-            if (
-                self.get_display().get_monitor_at_point(
-                    x + int(96 * self.scale), y + int(104 * self.scale)
-                )
-                != self.host
-            ):
-                self.rebuild()
+            mx, my = int(e.x_root), int(e.y_root)
+            target = self.reposition(x + mx - sx, y + my - sy, area=self.workarea(mx, my))
+            self.save(target)
             if self.restore_card:
                 self.card.open()
-            self.save()
             self.play(JUMP)
         else:
             self.play(WAVE)
-            self.card.at(self)
+            self.card.toggle()
         return True
 
     def menu(self, event):
@@ -993,10 +896,7 @@ class Companion(Overlay):
             sub.append(opt)
         sizes.set_submenu(sub)
         menu.append(sizes)
-        add(
-            "回到右下角",
-            lambda: (self.rebuild(self.reposition()), GLib.idle_add(self.save)),
-        )
+        add("回到右下角", self.move_to_corner)
         divider()
         add("退出 GPT娘", self.quit)
         menu.show_all()
@@ -1012,9 +912,9 @@ class Companion(Overlay):
         w, h = int(value * 192), int(value * 208)
         self.set_size_request(w, h)
         self.resize(w, h)
-        self.rebuild((round(x + 96 * (old - value)), round(y + 208 * (old - value))))
+        target = self.reposition(round(x + 96 * (old - value)), round(y + 208 * (old - value)))
         self.tick()
-        GLib.idle_add(self.save)
+        self.save(target)
 
     def toggle_track(self):
         self.track = not self.track
