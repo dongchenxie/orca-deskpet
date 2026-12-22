@@ -109,12 +109,15 @@ def find_form(root, n, q):
         return None
     nodes = list(walk(group))
     controls = [w for w in nodes if w.get_role_name() in ("push button", "toggle button")]
+    # Orca numbers the recommended choice first. Keep our returned list in API order.
+    order = sorted(range(len(q.options)), key=lambda i: i != q.recommended)
+    ranks = {i: str(rank) for rank, i in enumerate(order, 1)}
     options = []
     for i, option in enumerate(q.options):
         matches = []
         for btn in controls:
             leaves = [name(c) for c in walk(btn) if c.get_role_name() == "static"]
-            if leaves[:2] == [str(i + 1), clean(option)]:
+            if leaves[:2] == [ranks[i], clean(option)]:
                 matches.append(btn)
         options.append(unique(matches))
     entry = unique(
@@ -125,23 +128,63 @@ def find_form(root, n, q):
     return options, entry, controls
 
 
+def request_document(root):
+    # Chromium may only expose an application and a frame to a new AT-SPI client.
+    root.clear_cache()
+    for frame in children(root):
+        frame.clear_cache()
+        frame.get_attributes()
+        frame.get_relation_set()
+
+
+def wait_document(root, pump):
+    request_document(root)
+    for delay in (0, 0.08, 0.14, 0.24, 0.35, 0.5, 0.65, 0.8):
+        if delay:
+            pump(delay)
+        root.clear_cache()
+        if any(w.get_role_name() == "document web" and w.get_child_count() for w in walk(root)):
+            return
+    raise ValueError("missing web document")
+
+
+class ExistingDraft(ValueError):
+    pass
+
+
 class Desktop:
     def __init__(self):
         import gi
 
         gi.require_version("Atspi", "2.0")
-        from gi.repository import Atspi
+        from gi.repository import Atspi, GLib
 
         self.a = Atspi
+        self.glib = GLib
+        self.final_action = False
+        self.attempted = False
         Atspi.init()
         self.root = unique(w for w in children(Atspi.get_desktop(0)) if w.get_name() == "orca-ide")
         exe = Path("/proc", str(self.root.get_process_id()), "exe").resolve().name
         if exe != "orca-ide":
             raise ValueError("different application")
+        wait_document(self.root, self.pump)
+
+    def pump(self, delay):
+        loop = self.glib.MainLoop()
+        self.glib.timeout_add(round(delay * 1000), loop.quit)
+        loop.run()
+
+    def lookup(self, n, q):
+        try:
+            self.root.clear_cache()
+            return find_form(self.root, n, q)
+        except (ValueError, self.glib.Error):
+            # React can briefly expose only some controls. Never act on a partial match.
+            return None
 
     def get(self, n, q, open_item=False):
-        self.root.clear_cache()
-        form = find_form(self.root, n, q)
+        form = self.lookup(n, q)
         if form:
             return form
         if open_item:
@@ -153,13 +196,13 @@ class Desktop:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            request_document(self.root)
         end = time.monotonic() + 5
         while time.monotonic() < end:
-            self.root.clear_cache()
-            form = find_form(self.root, n, q)
+            self.pump(0.16)
+            form = self.lookup(n, q)
             if form:
                 return form
-            time.sleep(0.16)
         raise ValueError("missing form")
 
     def enabled(self, node):
@@ -174,6 +217,9 @@ class Desktop:
         action = unique(
             i for i in range(node.get_n_actions()) if node.get_action_name(i) == "press"
         )
+        if self.final_action:
+            # From here even a transport error could mean Orca accepted the click.
+            self.attempted = True
         if not node.do_action(action):
             raise ValueError("refused")
 
@@ -188,7 +234,7 @@ class Desktop:
 
     def fill(self, entry, extra):
         if self.read(entry) != "":
-            raise ValueError("existing draft")
+            raise ExistingDraft("existing draft")
         if extra and not entry.set_text_contents(extra):
             raise ValueError("input not supported")
 
@@ -199,7 +245,7 @@ def wait_for_state(ui, n, q, extra, selected, labels=()):
     end = time.monotonic() + 2
     for pause in (0, 0.05, 0.08, 0.12, 0.2, 0.3, 0.4, 0.5):
         if pause:
-            time.sleep(pause)
+            ui.pump(pause)
         if time.monotonic() > end:
             break
         options, entry, buttons = ui.get(n, q)
@@ -265,16 +311,37 @@ def submit(n, answers, ui, fresh, verified):
         if not fresh(n):
             return "changed"
         # Single-choice buttons may immediately submit. Never automatically click twice.
+        ui.final_action = step + 1 == len(answers)
         ui.press(target)
-    for pause in (0.3, 0.7, 1.4):
+    return wait_receipt(n, words, verified)
+
+
+def wait_receipt(n, words, verified):
+    for pause in (0.3, 0.7, 1.4, 2.5):
         time.sleep(pause)
         if verified(n, words):
             return "sent"
     return "unknown"
 
 
+def deliver(n, answers, fresh, verified):
+    try:
+        ui = Desktop()
+    except Exception:
+        return "no_form"
+    try:
+        return submit(n, answers, ui, fresh, verified)
+    except ExistingDraft:
+        return "draft"
+    except Exception:
+        if not ui.attempted:
+            return "not_sent"
+        # The last action might have reached Orca. Only poll for its receipt.
+        return wait_receipt(n, words_for(n, answers), verified)
+
+
 def accessible():
-    """Test a new AT-SPI connection without inspecting or changing any controls."""
+    """Check that Orca exposes a document, without opening items or editing controls."""
     try:
         probe = subprocess.run(
             [sys.executable, "-B", str(Path(__file__).resolve()), "--probe"],
@@ -303,13 +370,26 @@ def send(n, answers):
             timeout=42,
         )
         result = proc.stdout.strip()
-        return (
-            result
-            if result in ("sent", "changed", "unknown", "draft", "unavailable")
-            else "unknown"
-        )
+        if proc.returncode == 0 and result in (
+            "sent",
+            "changed",
+            "unknown",
+            "draft",
+            "no_form",
+            "not_sent",
+        ):
+            return result
     except (OSError, subprocess.SubprocessError, ValueError):
-        return "unknown"
+        pass
+    # A timeout or a lost child process does not rule out a completed submission.
+    from receipt import verified
+
+    try:
+        if verified(n, words_for(n, answers)):
+            return "sent"
+    except ValueError:
+        pass
+    return "unknown"
 
 
 if __name__ == "__main__":
@@ -334,6 +414,6 @@ if __name__ == "__main__":
         notice, answers = json.load(sys.stdin)
         notice["questions"] = tuple(load_question(q) for q in notice["questions"])
         notice["route"] = tuple(notice["route"])
-        print(submit(Notice(**notice), answers, Desktop(), fresh, verified))
+        print(deliver(Notice(**notice), answers, fresh, verified))
     except Exception:
-        print("unavailable")
+        print("unknown")

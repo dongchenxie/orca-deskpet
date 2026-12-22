@@ -59,6 +59,7 @@ class NativeFormTest(unittest.TestCase):
         self.send = node("push button", "Send")
         self.buttons = [*self.options, self.other, self.send]
         self.ui = Mock(spec=form.Desktop)
+        self.ui.attempted = False
         self.ui.get.return_value = self.options, self.entry, self.buttons
         self.ui.checked.return_value = False
         self.ui.enabled.return_value = True
@@ -74,6 +75,82 @@ class NativeFormTest(unittest.TestCase):
 
     def submit(self, answers):
         return form.submit(self.n, answers, self.ui, self.fresh, self.verified)
+
+    def deliver(self):
+        with patch.object(form, "Desktop", return_value=self.ui):
+            return form.deliver(self.n, [([1], "")], self.fresh, self.verified)
+
+    def test_wait_for_document_after_frame(self):
+        frame = node("frame")
+        root = node("application", "", frame)
+        doc = node("document web", "", node("section"))
+
+        def load(_delay):
+            frame.get_child_count.return_value = 1
+            frame.get_child_at_index.side_effect = [doc].__getitem__
+
+        form.wait_document(root, load)
+        frame.get_attributes.assert_called_once()
+        frame.get_relation_set.assert_called_once()
+
+    def test_frame_without_document_is_not_ready(self):
+        with self.assertRaisesRegex(ValueError, "missing web document"):
+            form.wait_document(node("application", "", node("frame")), Mock())
+        with patch.object(form, "Desktop", side_effect=ValueError("no document")):
+            result = form.deliver(self.n, [([1], "")], self.fresh, self.verified)
+        self.assertEqual(result, "no_form")
+        self.verified.assert_not_called()
+
+    def test_transient_partial_form_waits_for_all_controls(self):
+        self.ui.glib = Mock(Error=RuntimeError)
+        self.ui.root = self.root()
+        self.ui.lookup.side_effect = lambda n, q: form.Desktop.lookup(self.ui, n, q)
+        ready = self.options, self.entry, self.buttons
+        with patch.object(form, "find_form", side_effect=[ValueError("partial"), ready]):
+            self.assertEqual(form.Desktop.get(self.ui, self.n, self.q), ready)
+        self.ui.pump.assert_called_once()
+        self.ui.press.assert_not_called()
+
+    def test_missing_controls_before_click_are_not_sent(self):
+        self.ui.get.side_effect = ValueError("missing form")
+        self.assertEqual(self.deliver(), "not_sent")
+        self.ui.press.assert_not_called()
+        self.verified.assert_not_called()
+
+    def test_existing_text_is_a_draft(self):
+        self.ui.fill.side_effect = form.ExistingDraft("existing draft")
+        self.assertEqual(self.deliver(), "draft")
+        self.ui.press.assert_not_called()
+        self.verified.assert_not_called()
+
+    def test_click_transport_error_only_checks_receipts(self):
+        press = form.Desktop.press
+        self.ui.press.side_effect = lambda b: press(self.ui, b)
+        target = self.options[1]
+        target.get_n_actions.return_value = 1
+        target.get_action_name.return_value = "press"
+        target.do_action.side_effect = RuntimeError("connection lost")
+        self.verified.side_effect = [False, False, False, True]
+        self.assertEqual(self.deliver(), "sent")
+        target.do_action.assert_called_once_with(0)
+        self.assertEqual(self.verified.call_count, 4)
+
+    def test_disabled_button_does_not_count_as_submission(self):
+        press = form.Desktop.press
+        self.ui.press.side_effect = lambda b: press(self.ui, b)
+        self.ui.enabled.return_value = False
+        self.assertEqual(self.deliver(), "not_sent")
+        self.options[1].do_action.assert_not_called()
+        self.verified.assert_not_called()
+
+    def test_lost_child_checks_receipt_without_restarting(self):
+        for found, expected in [(True, "sent"), (False, "unknown")]:
+            error = form.subprocess.TimeoutExpired("helper", 42)
+            with patch.object(form.subprocess, "run", side_effect=error) as run:
+                with patch("receipt.verified", return_value=found) as check:
+                    self.assertEqual(form.send(self.n, [([1], "")]), expected)
+                check.assert_called_once_with(self.n, "蓝色")
+                run.assert_called_once()
 
     def test_single_choice(self):
         self.assertEqual(self.submit([([1], "")]), "sent")
@@ -210,6 +287,11 @@ class NativeFormTest(unittest.TestCase):
         self.assertEqual(controls, self.buttons)
         self.assertIsNone(form.find_form(root, replace(self.n, title="礼盒"), self.q))
         self.assertIsNone(form.find_form(root, self.n, replace(self.q, prompt="换个颜色？")))
+
+    def test_recommended_option_is_displayed_first_but_keeps_original_index(self):
+        self.buttons[:2] = [button(1, "蓝色"), button(2, "红色")]
+        options, _, _ = form.find_form(self.root(), self.n, replace(self.q, recommended=1))
+        self.assertEqual(options, [self.buttons[1], self.buttons[0]])
 
     def test_reject_ambiguous_buttons(self):
         with self.assertRaises(ValueError):

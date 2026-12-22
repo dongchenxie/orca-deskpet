@@ -432,21 +432,23 @@ class Card(Overlay):
 
     def sent(self, n, result):
         self.pending = None
+        number = "#" + n.route[2] if len(n.route) == 3 else n.source
         self.note = {
-            "sent": "已发送，Orca 已确认收到。",
+            "sent": f"已发送 {number}，Orca 已确认收到。",
             "demo": "已完成演示，没有发送真实回复。",
-            "changed": "原题有变化或暂时无法核实，未发送。请刷新确认。",
-            "draft": "表单已有草稿或选项未能核实，请在 Orca 查看。",
-            "unknown": "尚未收到回执，请到 Orca 核对。不会自动重发。",
-            "unavailable": "未能确认提交结果，请在 Orca 核对。不会自动重发。",
-        }.get(result, "请在 Orca 核对结果。")
+            "changed": f"{number} 未发送。原题有变化或无法核实，请刷新确认。",
+            "draft": f"{number} 未提交。原表单有草稿或选项未核实，请到 Orca 查看。",
+            "no_form": f"{number} 未发送。Orca 的答题控件还没加载好，请稍后再试。",
+            "not_sent": f"{number} 未发送。无法操作原题或选项，请到 Orca 查看。",
+            "unknown": f"{number} 发送结果待确认。请在 Orca 核对回执，勿重复发送。",
+        }.get(result, f"请在 Orca 核对 {number} 的结果。")
         if result in ("sent", "demo"):
             self.pet.play(JUMP)
             self.pet.completed.add(n.key)
             self.pet.inbox.update(
                 [x for x in self.pet.inbox.rows if x.key != n.key], time.monotonic()
             )
-        elif result != "changed":
+        elif result not in ("changed", "no_form", "not_sent"):
             self.locked.add(n.key)
         self.refresh()
         if self.pet.monitor:
