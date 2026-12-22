@@ -20,7 +20,7 @@
 
 ```sh
 sudo apt install git python3-gi python3-gi-cairo python3-cairo gir1.2-gtk-3.0 \
-  gir1.2-atspi-2.0 at-spi2-core libglib2.0-bin wmctrl fonts-noto-cjk
+  gir1.2-atspi-2.0 at-spi2-core libglib2.0-bin python3-xlib wmctrl fonts-noto-cjk
 git clone https://github.com/dongchenxie/orca-deskpet.git
 cd orca-deskpet
 ./launch.sh --demo
@@ -53,6 +53,8 @@ cd orca-deskpet
 点「发送消息」才调用 `orca-ide agent send`。发送前重新核对 Bot 和会话，繁忙的对话按 Orca 默认行为排队。「已接收」表示 Orca 接收了消息，Bot 可能仍在处理。输入框限 2,000 字符，开头为连字符的内容请到原界面发送。CLI 会短暂把消息文本放在本机进程参数中，请勿用此入口发送密钥。未知结果请先在 Orca 核对，桌宠不会自动重发。
 
 **Needs Me** 来自本机工作区和 Bot 待办。正常情况下约每 6 秒检查工作区，每个 Bot 约每 25 秒检查一次。卡片会显示题目和选项，分享屏幕前可以暂停弹窗。带选项的 Bot 事项需要可用的 AT-SPI 才能在卡片上答题。点击发送后，桌宠会比对事项、版本、题目和选项，再通过 [Orca 原生答题表单](https://github.com/stablyai/orca/blob/v1.4.314/src/renderer/src/components/bots/items/BotItemQuickReplyRows.tsx) 提交并核对回执。原表单未显示时可能短暂唤起 Orca。若辅助服务暂时不可用，卡片保留原窗口入口。
+
+**「其他」输入** 在部分 Linux 版 Orca 中无法通过辅助接口直接写入。此时桌宠使用 X11 的纯文本拖放把回答送到原题的空输入框，不占用剪贴板，也不模拟键盘输入。桌宠会核对目标窗口、输入框和写入后的内容。如果你正在拖动其他东西，请等拖动结束后再点「发送」。单题单选时，若原表单已有与本次回答完全一致的文字，桌宠会直接核对，不再重复填写。其他草稿不会被覆盖。
 
 发送提示会标明事项编号。桌宠只会重复查询回执，不会自动重发。
 

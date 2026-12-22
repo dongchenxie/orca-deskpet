@@ -1,5 +1,6 @@
 """In-memory form, controls and receipts. No desktop session or subprocess required."""
 
+import importlib.util
 import unittest
 from dataclasses import replace
 from unittest.mock import Mock, call, patch
@@ -48,6 +49,7 @@ class NativeFormTest(unittest.TestCase):
         )
         self.options = [button(i, s) for i, s in enumerate(self.q.options, 1)]
         self.entry = node("entry", tag="textarea")
+        self.entry.get_interfaces.return_value = ["Text", "EditableText"]
         self.entry.get_text.return_value = ""
 
         def write(text):
@@ -64,7 +66,7 @@ class NativeFormTest(unittest.TestCase):
         self.ui.checked.return_value = False
         self.ui.enabled.return_value = True
         self.ui.read.side_effect = lambda entry: entry.get_text(0, -1)
-        self.ui.fill.side_effect = lambda entry, text: form.Desktop.fill(self.ui, entry, text)
+        self.ui.fill.side_effect = lambda *args: form.Desktop.fill(self.ui, *args)
         self.fresh = Mock(return_value=True)
         self.verified = Mock(return_value=True)
 
@@ -164,6 +166,78 @@ class NativeFormTest(unittest.TestCase):
         self.ui.press.assert_called_once_with(self.other)
         self.verified.assert_called_once_with(self.n, "绿色")
 
+    def test_chromium_other_uses_one_drop_and_reads_back(self):
+        self.ui.root = Mock()
+        self.ui.root.get_process_id.return_value = 123
+        self.entry.get_interfaces.return_value = ["Text", "Action"]
+        text = "蓝绿 A/B 🎨"
+
+        def receive(pid, payload, locate):
+            self.assertEqual((pid, payload), (123, text))
+            locate()
+            self.entry.get_text.return_value = payload
+
+        with patch("x11_text.drop_text", side_effect=receive) as drop:
+            self.assertEqual(self.submit([([], text)]), "sent")
+        drop.assert_called_once()
+        self.ui.drop_location.assert_called_once_with(self.n, self.q, self.entry)
+        self.entry.set_text_contents.assert_not_called()
+        self.ui.press.assert_called_once_with(self.other)
+        self.verified.assert_called_once_with(self.n, text)
+
+    def test_drop_without_matching_readback_does_not_submit(self):
+        self.ui.root = Mock()
+        self.entry.get_interfaces.return_value = ["Text"]
+        with patch("x11_text.drop_text") as drop:
+            self.assertEqual(self.submit([([], "绿色")]), "draft")
+        drop.assert_called_once()
+        self.ui.press.assert_not_called()
+
+    def test_identical_other_is_not_appended_to_a_second_time(self):
+        self.entry.get_text.return_value = "绿色"
+        self.assertEqual(self.submit([([], "绿色")]), "sent")
+        self.entry.set_text_contents.assert_not_called()
+        self.ui.press.assert_called_once_with(self.other)
+
+    def test_native_text_changed_during_last_check(self):
+        self.ui.read.side_effect = ["", "绿色", "用户修改后的草稿"]
+        self.assertEqual(self.submit([([], "绿色")]), "draft")
+        self.ui.press.assert_not_called()
+        self.verified.assert_not_called()
+
+    def test_different_drop_target_is_rejected(self):
+        self.ui.lookup.return_value = (self.options, node("entry"), self.buttons)
+        with self.assertRaisesRegex(ValueError, "different form"):
+            form.Desktop.drop_location(self.ui, self.n, self.q, self.entry)
+        self.entry.set_text_contents.assert_not_called()
+
+    @unittest.skipUnless(importlib.util.find_spec("Xlib"), "requires python3-xlib")
+    def test_existing_drag_does_not_touch_selection(self):
+        from x11_text import drop_text
+
+        fake = Mock()
+        fake.get_selection_owner.return_value = object()
+        with patch("x11_text.window_for"), patch("Xlib.display.Display", return_value=fake):
+            with self.assertRaisesRegex(ValueError, "another drag"):
+                drop_text(123, "绿色", lambda: ((1, 2, 300, 400), (50, 60)))
+        fake.screen.assert_not_called()
+        fake.close.assert_called_once()
+
+    @unittest.skipUnless(importlib.util.find_spec("Xlib"), "requires python3-xlib")
+    def test_moved_form_aborts_before_drop(self):
+        from x11_text import drop_text
+
+        first = ((1, 2, 300, 400), (50, 60))
+        moved = ((1, 2, 300, 400), (50, 100))
+        locate = Mock(side_effect=[first, moved])
+        with (
+            patch("Xlib.display.Display"),
+            patch("x11_text.window_for"),
+            patch("x11_text.transfer") as send,
+        ):
+            drop_text(123, "绿色", locate)
+            self.assertFalse(send.call_args.args[-1]())
+
     def test_read_uses_atspi_text_interface(self):
         class Entry:
             def get_text(self):
@@ -176,10 +250,10 @@ class NativeFormTest(unittest.TestCase):
         api.Text.get_text.assert_called_once_with(entry, 0, -1)
 
     def test_wait_for_delayed_text_and_submit(self):
-        self.ui.read.side_effect = ["", "", "绿色", "绿色", "绿色"]
+        self.ui.read.side_effect = ["", "", "绿色", "绿色", "绿色", "绿色"]
         initial = self.options, self.entry, self.options
         ready = self.options, self.entry, self.buttons
-        self.ui.get.side_effect = [initial, initial, initial, ready, ready]
+        self.ui.get.side_effect = [initial, initial, initial, ready, ready, ready]
         self.ui.enabled.side_effect = [False, True]
         self.assertEqual(self.submit([([], "绿色")]), "sent")
         self.entry.set_text_contents.assert_called_once_with("绿色")

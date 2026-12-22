@@ -232,10 +232,53 @@ class Desktop:
         # Accessible.get_text() returns the interface. Explicitly use Text for offsets.
         return self.a.Text.get_text(entry, 0, -1)
 
-    def fill(self, entry, extra):
+    def drop_location(self, n, q, entry):
+        # Validate the actual DOM element at the point, not just a bounding box.
+        self.pump(0.02)
+        form = self.lookup(n, q)
+        if not form or form[1] != entry or any(self.checked(b) for b in form[0]):
+            raise ValueError("different form")
+        st = self.a.StateType
+        if not self.enabled(entry) or not all(
+            entry.get_state_set().contains(s) for s in (st.EDITABLE, st.SHOWING, st.VISIBLE)
+        ):
+            raise ValueError("unavailable input")
         if self.read(entry) != "":
             raise ExistingDraft("existing draft")
-        if extra and not entry.set_text_contents(extra):
+        frame = ancestor(entry, "frame")
+        doc = ancestor(entry, "document web")
+        coord = self.a.CoordType.SCREEN
+        if not frame or not doc:
+            raise ValueError("missing container")
+        bounds = frame.get_extents(coord)
+        r = entry.get_extents(coord)
+        x, y = r.x + r.width // 2, r.y + r.height // 2
+        if (
+            r.width < 4
+            or r.height < 4
+            or not bounds.x <= x < bounds.x + bounds.width
+            or not bounds.y <= y < bounds.y + bounds.height
+            or doc.get_accessible_at_point(x, y, coord) != entry
+        ):
+            raise ValueError("unsafe drop position")
+        return (bounds.x, bounds.y, bounds.width, bounds.height), (x, y)
+
+    def fill(self, n, q, entry, extra):
+        current = self.read(entry)
+        if current:
+            # A previous attempt may have filled this exact answer. Never append
+            # to it or replace a different native draft.
+            if current == extra and not q.multi and len(n.questions) == 1:
+                return
+            raise ExistingDraft("existing draft")
+        if not extra:
+            return
+        if "EditableText" not in entry.get_interfaces():
+            # Chromium exposes Text and EDITABLE but no AT-SPI text writer.
+            from x11_text import drop_text
+
+            drop_text(self.root.get_process_id(), extra, lambda: self.drop_location(n, q, entry))
+        elif not entry.set_text_contents(extra):
             raise ValueError("input not supported")
 
 
@@ -282,7 +325,7 @@ def submit(n, answers, ui, fresh, verified):
         if any(ui.checked(b) for b in options):
             return "draft"
         extra = extra.strip()
-        ui.fill(entry, extra)
+        ui.fill(n, q, entry, extra)
         if q.multi:
             if extra and indices:
                 options = wait_for_state(ui, n, q, extra, ())
@@ -310,6 +353,17 @@ def submit(n, answers, ui, fresh, verified):
             target = options[indices[0]]
         if not fresh(n):
             return "changed"
+        if extra:
+            # The user could have edited the native draft during the CLI lookup.
+            ui.pump(0.02)
+            options, current, buttons = ui.get(n, q)
+            if (
+                current != entry
+                or ui.read(current) != extra
+                or target not in buttons
+                or {i for i, b in enumerate(options) if ui.checked(b)} != set(indices)
+            ):
+                return "draft"
         # Single-choice buttons may immediately submit. Never automatically click twice.
         ui.final_action = step + 1 == len(answers)
         ui.press(target)
